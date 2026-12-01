@@ -88,6 +88,11 @@ pub(super) enum CleanupItem {
     ShaderModule(vk::ShaderModule),
 }
 
+struct DescriptorPoolEntry {
+    pool: vk::DescriptorPool,
+    allocated: u32,
+}
+
 /// Logical device state shared between the renderer, textures and fences.
 pub(super) struct Device {
     pub(super) raw: ash::Device,
@@ -99,6 +104,7 @@ pub(super) struct Device {
     pub(super) external_semaphore_fd: Option<khr::external_semaphore_fd::Device>,
     pub(super) memory_props: vk::PhysicalDeviceMemoryProperties,
     cleanup: Mutex<Vec<(u64, CleanupItem)>>,
+    descriptor_pools: Mutex<Vec<DescriptorPoolEntry>>,
 }
 
 impl fmt::Debug for Device {
@@ -130,7 +136,17 @@ impl Device {
                 CleanupItem::Buffer(buffer) => self.raw.destroy_buffer(buffer, None),
                 CleanupItem::Semaphore(semaphore) => self.raw.destroy_semaphore(semaphore, None),
                 CleanupItem::DescriptorSet(pool, set) => {
+                    let mut pools = self.descriptor_pools.lock().unwrap();
                     let _ = self.raw.free_descriptor_sets(pool, &[set]);
+                    if let Some(pos) = pools.iter().position(|entry| entry.pool == pool) {
+                        pools[pos].allocated = pools[pos].allocated.saturating_sub(1);
+                        // Keep one warm pool to avoid create/destroy churn in steady state,
+                        // but destroy excess pools once they drain after a burst.
+                        if pools[pos].allocated == 0 && pools.len() > 1 {
+                            self.raw.destroy_descriptor_pool(pool, None);
+                            pools.swap_remove(pos);
+                        }
+                    }
                 }
                 CleanupItem::ShaderModule(module) => self.raw.destroy_shader_module(module, None),
             }
@@ -158,6 +174,54 @@ impl Device {
         }
     }
 
+    /// Allocates a descriptor set from an existing pool or creates a new pool if needed.
+    pub(super) fn allocate_descriptor_set(
+        &self,
+        layout: vk::DescriptorSetLayout,
+    ) -> Result<(vk::DescriptorPool, vk::DescriptorSet), VulkanError> {
+        let mut pools = self.descriptor_pools.lock().unwrap();
+        let layouts = [layout];
+        for entry in pools.iter_mut() {
+            if entry.allocated < DESCRIPTOR_POOL_SIZE {
+                let allocate_info = vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(entry.pool)
+                    .set_layouts(&layouts);
+                if let Ok(sets) = unsafe { self.raw.allocate_descriptor_sets(&allocate_info) } {
+                    entry.allocated += 1;
+                    return Ok((entry.pool, sets[0]));
+                }
+            }
+        }
+
+        // No free pool, create a new one.
+        let sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(DESCRIPTOR_POOL_SIZE * custom::MAX_CUSTOM_TEXTURES as u32),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .descriptor_count(DESCRIPTOR_POOL_SIZE),
+        ];
+        let create_info = vk::DescriptorPoolCreateInfo::default()
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+            .max_sets(DESCRIPTOR_POOL_SIZE)
+            .pool_sizes(&sizes);
+        let pool = unsafe { self.raw.create_descriptor_pool(&create_info, None) }?;
+
+        let allocate_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&layouts);
+        let sets = match unsafe { self.raw.allocate_descriptor_sets(&allocate_info) } {
+            Ok(sets) => sets,
+            Err(err) => {
+                unsafe { self.raw.destroy_descriptor_pool(pool, None) };
+                return Err(err.into());
+            }
+        };
+        pools.push(DescriptorPoolEntry { pool, allocated: 1 });
+        Ok((pool, sets[0]))
+    }
+
     /// Finds a memory type index in `type_bits` with the given property flags.
     pub(super) fn find_memory_type(&self, type_bits: u32, props: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory_props.memory_type_count).find(|&i| {
@@ -174,6 +238,9 @@ impl Drop for Device {
         unsafe {
             let _ = self.raw.device_wait_idle();
             self.process_cleanup(u64::MAX);
+            for entry in self.descriptor_pools.get_mut().unwrap().drain(..) {
+                self.raw.destroy_descriptor_pool(entry.pool, None);
+            }
             self.raw.destroy_semaphore(self.timeline, None);
             self.raw.destroy_device(None);
         }
@@ -321,7 +388,6 @@ pub struct VulkanRenderer {
     shaderc: Option<shaderc::Compiler>,
     /// Samplers per (downscale, upscale) filter combination.
     samplers: HashMap<(TextureFilter, TextureFilter), vk::Sampler>,
-    descriptor_pools: Vec<(vk::DescriptorPool, u32)>,
 
     /// Timeline points to wait for on the next submission.
     pending_timeline_waits: Vec<u64>,
@@ -458,6 +524,7 @@ impl VulkanRenderer {
             external_semaphore_fd,
             memory_props,
             cleanup: Mutex::new(Vec::new()),
+            descriptor_pools: Mutex::new(Vec::new()),
         });
 
         // Query supported formats.
@@ -602,7 +669,6 @@ impl VulkanRenderer {
             custom_sampler,
             shaderc: None,
             samplers,
-            descriptor_pools: Vec::new(),
             pending_timeline_waits: Vec::new(),
             pending_binary_waits: Vec::new(),
             dmabuf_textures: Vec::new(),
@@ -1204,41 +1270,7 @@ impl VulkanRenderer {
         &mut self,
         layout: vk::DescriptorSetLayout,
     ) -> Result<(vk::DescriptorPool, vk::DescriptorSet), VulkanError> {
-        for (pool, free) in self.descriptor_pools.iter_mut() {
-            if *free > 0 {
-                let layouts = [layout];
-                let allocate_info = vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(*pool)
-                    .set_layouts(&layouts);
-                if let Ok(sets) = unsafe { self.device.raw.allocate_descriptor_sets(&allocate_info) } {
-                    *free -= 1;
-                    return Ok((*pool, sets[0]));
-                }
-            }
-        }
-
-        // No free pool, create a new one.
-        let sizes = [
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(DESCRIPTOR_POOL_SIZE),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                .descriptor_count(64),
-        ];
-        let create_info = vk::DescriptorPoolCreateInfo::default()
-            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-            .max_sets(DESCRIPTOR_POOL_SIZE)
-            .pool_sizes(&sizes);
-        let pool = unsafe { self.device.raw.create_descriptor_pool(&create_info, None) }?;
-
-        let layouts = [layout];
-        let allocate_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pool)
-            .set_layouts(&layouts);
-        let sets = unsafe { self.device.raw.allocate_descriptor_sets(&allocate_info) }?;
-        self.descriptor_pools.push((pool, DESCRIPTOR_POOL_SIZE - 1));
-        Ok((pool, sets[0]))
+        self.device.allocate_descriptor_set(layout)
     }
 
     /// Imports a dmabuf as a `VkImage` with bound memory.
@@ -1751,14 +1783,11 @@ impl Drop for VulkanRenderer {
             for (_, sampler) in self.samplers.drain() {
                 raw.destroy_sampler(sampler, None);
             }
-            // Drop cached textures and buffers first so their cleanup lands in the queue,
-            // then destroy the descriptor pools they reference.
+            // Drop cached textures and buffers first so their cleanup lands in the queue;
+            // remaining descriptor pools are destroyed when `Device` drops.
             self.dmabuf_textures.clear();
             self.render_buffers.clear();
             self.device.process_cleanup(u64::MAX);
-            for (pool, _) in self.descriptor_pools.drain(..) {
-                raw.destroy_descriptor_pool(pool, None);
-            }
             raw.destroy_command_pool(self.command_pool, None);
         }
     }
@@ -2856,5 +2885,108 @@ pub(super) unsafe fn transfer_restore(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::renderer::Frame;
+    use crate::backend::vulkan::Instance;
+
+    fn create_test_renderer() -> Option<VulkanRenderer> {
+        let instance = Instance::new(Version::VERSION_1_3, None).ok()?;
+        PhysicalDevice::enumerate(&instance)
+            .ok()?
+            .find_map(|phd| VulkanRenderer::new(&phd).ok())
+    }
+
+    #[test]
+    fn descriptor_pools_reused_across_frames() {
+        let Some(mut renderer) = create_test_renderer() else {
+            return;
+        };
+
+        let size: Size<i32, BufferCoord> = Size::from((64, 64));
+        let output_size: Size<i32, Physical> = Size::from((64, 64));
+        let full = Rectangle::from_size(output_size);
+
+        let mut offscreen = renderer
+            .create_buffer(Fourcc::Abgr8888, size)
+            .expect("create offscreen buffer");
+        let src_pixels = vec![255u8; 16 * 16 * 4];
+        let src_tex = renderer
+            .import_memory(&src_pixels, Fourcc::Abgr8888, (16, 16).into(), false)
+            .expect("import source texture");
+
+        let shader = "\
+            #version 450\n\
+            layout(set = 0, binding = 0) uniform sampler2D tex;\n\
+            layout(location = 0) in vec2 v_coords;\n\
+            layout(location = 0) out vec4 out_color;\n\
+            void main() { out_color = texture(tex, v_coords); }\n";
+        let program = renderer
+            .compile_custom_pixel_shader(shader, &[], &["tex"])
+            .expect("compile custom shader");
+
+        for _ in 0..=DESCRIPTOR_POOL_SIZE {
+            let mut target = renderer.bind(&mut offscreen).expect("bind offscreen");
+            let mut frame = renderer
+                .render(&mut target, output_size, Transform::Normal)
+                .expect("begin frame");
+            frame
+                .render_texture_from_to(
+                    &src_tex,
+                    Rectangle::from_size((16.0, 16.0).into()),
+                    full,
+                    &[full],
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                )
+                .expect("draw texture");
+            frame
+                .render_custom(&program, full, &[full], &[], &[("tex", &src_tex)], 1.0)
+                .expect("draw custom");
+            frame
+                .finish()
+                .expect("finish frame")
+                .wait()
+                .expect("wait for frame");
+        }
+
+        renderer.cleanup();
+        let pools = renderer.device.descriptor_pools.lock().unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].allocated, 1);
+    }
+
+    #[test]
+    fn descriptor_pools_reclaim_empty_after_burst() {
+        let Some(renderer) = create_test_renderer() else {
+            return;
+        };
+
+        let count = DESCRIPTOR_POOL_SIZE as usize + 16;
+        let allocated: Vec<_> = (0..count)
+            .map(|_| {
+                renderer
+                    .device
+                    .allocate_descriptor_set(renderer.ds_layout)
+                    .expect("allocate descriptor set")
+            })
+            .collect();
+        assert_eq!(renderer.device.descriptor_pools.lock().unwrap().len(), 2);
+
+        let cleanup_items: Vec<_> = allocated
+            .into_iter()
+            .map(|(pool, set)| CleanupItem::DescriptorSet(pool, set))
+            .collect();
+        renderer.device.defer_destroy(0, cleanup_items);
+        renderer.device.process_cleanup(0);
+
+        let pools = renderer.device.descriptor_pools.lock().unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].allocated, 0);
     }
 }
